@@ -3,7 +3,7 @@
 	"id": "brbridger",
 	"version": "${version}",
 	"name": "BR Bridger",
-	"description": "Client-side bridge practice assist with a configurable toggle.",
+	"description": "Press a hotkey to automatically speedbridge backwards, away from where you are looking.",
 	"environment": "client",
 	"entrypoints": {
 		"client": [

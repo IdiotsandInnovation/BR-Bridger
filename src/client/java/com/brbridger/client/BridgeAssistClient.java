@@ -5,13 +5,10 @@ import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.minecraft.client.KeyMapping;
-import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
-import net.minecraft.world.item.BlockItem;
-import net.minecraft.world.item.ItemStack;
 
 public class BridgeAssistClient implements ClientModInitializer {
-	private boolean assistEnabled;
+	private final SpeedBridger bridger = new SpeedBridger();
 
 	@Override
 	public void onInitializeClient() {
@@ -25,41 +22,15 @@ public class BridgeAssistClient implements ClientModInitializer {
 				category
 		));
 
+		// Movement and rotation must be applied before the player ticks.
+		ClientTickEvents.START_CLIENT_TICK.register(bridger::preTick);
+
+		// Placement runs after the player has moved this tick.
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
-			if (client.player == null || client.level == null) {
-				assistEnabled = false;
-				return;
-			}
-
 			while (toggleKey.consumeClick()) {
-				if (assistEnabled) {
-					assistEnabled = false;
-					client.player.sendSystemMessage(Component.translatable("message.brbridger.disabled"));
-				} else if (isHoldingBlock(client.player.getMainHandItem())) {
-					assistEnabled = true;
-					client.player.sendSystemMessage(Component.translatable("message.brbridger.enabled"));
-				} else {
-					client.player.sendSystemMessage(Component.translatable("message.brbridger.select_block"));
-				}
+				bridger.toggle(client);
 			}
-
-			if (!assistEnabled) {
-				return;
-			}
-
-			if (!isHoldingBlock(client.player.getMainHandItem())) {
-				assistEnabled = false;
-				client.player.sendSystemMessage(Component.translatable("message.brbridger.no_block"));
-				return;
-			}
-
-			if (client.gui.screen() == null && !client.player.isSpectator()) {
-				KeyMapping.click(KeyMappingHelper.getBoundKeyOf(client.options.keyUse));
-			}
+			bridger.postTick(client);
 		});
-	}
-
-	private static boolean isHoldingBlock(ItemStack stack) {
-		return !stack.isEmpty() && stack.getItem() instanceof BlockItem;
 	}
 }

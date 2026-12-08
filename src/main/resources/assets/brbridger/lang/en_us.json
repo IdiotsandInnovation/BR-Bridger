@@ -1,8 +1,11 @@
 {
 	"key.category.brbridger.controls": "BR Bridger",
-	"key.brbridger.toggle": "Toggle bridge assist",
-	"message.brbridger.enabled": "Bridge assist enabled",
-	"message.brbridger.disabled": "Bridge assist disabled",
-	"message.brbridger.select_block": "Hold a placeable block in your main hand first",
-	"message.brbridger.no_block": "Bridge assist stopped: no placeable block in main hand"
+	"key.brbridger.toggle": "Start/stop speedbridge",
+	"message.brbridger.enabled": "Speedbridging started",
+	"message.brbridger.disabled": "Speedbridging stopped",
+	"message.brbridger.cannot_start": "Can't speedbridge while flying, riding or spectating",
+	"message.brbridger.not_on_ground": "Stand on a block to start speedbridging",
+	"message.brbridger.no_blocks": "Put a placeable block in your hotbar first",
+	"message.brbridger.out_of_blocks": "Speedbridging stopped: out of blocks",
+	"message.brbridger.fell": "Speedbridging stopped: you fell off the bridge"
 }

@@ -1,22 +1,32 @@
 # BR Bridger
 
-A client-side Fabric mod for practicing Minecraft Java 26.3 bridging.
+A client-side Fabric mod for Minecraft Java 26.3 that speedbridges for you.
 
 ## Use
 
-1. Hold a placeable block in your main hand.
-2. Aim at a block face or edge and press `G` to enable bridge assist.
-3. Move and aim normally; the mod repeatedly invokes Minecraft's usual use action, so vanilla placement rules apply.
-4. Press `G` again to stop.
+1. Stand on a block with placeable blocks anywhere in your hotbar.
+2. Look in the direction **opposite** to where you want the bridge to go.
+3. Press `G`.
 
-The key can be changed under **Options > Controls > Key Binds > BR Bridger**. Assist automatically stops if the main hand no longer contains a block item or when you leave the world. Player movement and camera aiming remain manual.
+The mod snaps your view to the nearest of 8 directions (so straight and diagonal bridges both work), tilts your view down, and walks you backwards. It places a block under each column before you step onto it. It switches to another hotbar stack when the current one runs out.
+
+Bridging stops when you:
+
+- press `G` again
+- open any screen (inventory, chat, pause menu, ...)
+- run out of blocks in your hotbar
+- fall off the bridge, die, or start flying
+
+Change the key under **Options > Controls > Key Binds > BR Bridger**.
+
+> Many multiplayer servers treat automated bridging as cheating. Use it in single-player or where it's allowed.
 
 ## Build
 
-Install a Java 25 JDK, then run:
+You need a Java 25 JDK.
 
 ```sh
 ./gradlew build
 ```
 
-The mod JAR is written to `build/libs/br-bridger-1.0.0.jar`. Install it in a Fabric 26.3 profile together with Fabric API.
+The JAR is written to `build/libs/br-bridger-2.0.0.jar`. Install it in a Fabric 26.3 profile together with Fabric API.
