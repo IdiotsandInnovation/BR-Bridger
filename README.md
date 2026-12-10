@@ -23,7 +23,7 @@ Bridging stops when you:
 
 Change the key under **Options > Controls > Key Binds > BR Bridger**.
 
-> Many multiplayer servers treat automated bridging as cheating. Use it in single-player or where it's allowed.
+> Many multiplayer servers treat automated bridging as cheating. Use it in single-player or where it's allowed. I am not responsable for any crap you get in for using this.
 
 ## Build
 
