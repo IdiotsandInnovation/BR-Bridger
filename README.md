@@ -8,7 +8,11 @@ A client-side Fabric mod for Minecraft Java 26.3 that speedbridges for you.
 2. Look in the direction **opposite** to where you want the bridge to go.
 3. Press `G`.
 
-The mod snaps your view to the nearest of 8 directions (so straight and diagonal bridges both work), tilts your view down, and walks you backwards. It places a block under each column before you step onto it. It switches to another hotbar stack when the current one runs out.
+The mod only presses keys and moves the camera, the same as a player would. It smoothly turns your view to the nearest straight direction (north, south, east or west) and down toward the bridge, then holds the back key.
+
+Near each edge it taps sneak, so vanilla's sneak-at-edge keeps you from falling off. When your crosshair lands on the side of the edge block, it right-clicks, and vanilla places the block normally. It clicks at most 10 times a second.
+
+When a stack runs out, it presses the hotbar key for the next stack of blocks.
 
 Bridging stops when you:
 

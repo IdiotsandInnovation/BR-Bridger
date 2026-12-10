@@ -4,7 +4,9 @@ import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
 import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Minecraft;
 import net.minecraft.resources.Identifier;
 
 public class BridgeAssistClient implements ClientModInitializer {
@@ -22,15 +24,15 @@ public class BridgeAssistClient implements ClientModInitializer {
 				category
 		));
 
-		// Movement and rotation must be applied before the player ticks.
-		ClientTickEvents.START_CLIENT_TICK.register(bridger::preTick);
-
-		// Placement runs after the player has moved this tick.
-		ClientTickEvents.END_CLIENT_TICK.register(client -> {
+		// Inputs are applied at the start of the tick, before vanilla reads them.
+		ClientTickEvents.START_CLIENT_TICK.register(client -> {
 			while (toggleKey.consumeClick()) {
 				bridger.toggle(client);
 			}
-			bridger.postTick(client);
+			bridger.preTick(client);
 		});
+
+		// Camera glide runs per frame so it stays smooth at any frame rate.
+		LevelRenderEvents.END_MAIN.register(context -> bridger.onFrame(Minecraft.getInstance()));
 	}
 }

@@ -4,47 +4,64 @@ import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.Options;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.Mth;
-import net.minecraft.world.InteractionHand;
-import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.HitResult;
 
 /**
- * Automated backwards speedbridge.
+ * Backwards speedbridging driven only by player inputs.
  *
- * <p>On activation the current view yaw is snapped to the nearest 45° and locked, the pitch is
- * angled down at the bridge, and the player walks backwards - i.e. in the direction opposite to
- * where they were looking - while a block is placed under every column the player is about to
- * step onto.
+ * <p>The mod does nothing a player couldn't do with a mouse and keyboard: it turns the camera,
+ * holds the back and sneak keys, presses the use key and picks hotbar slots. Block placement goes
+ * through the normal crosshair raycast and use-item path, and edge safety comes from vanilla's
+ * sneak-at-edge behaviour.
+ *
+ * <p>Technique: face back along the bridge (opposite to the travel direction) at a steep pitch and
+ * walk backwards. As the player steps over the edge, the crosshair lands on the side face of the
+ * last block, and a click places the next block there. Sneak is held only during the final moment
+ * before the edge, so the player moves at full walking speed the rest of the time.
  */
 final class SpeedBridger {
-	/** Pitch held while bridging; looks down at the edge of the bridge. */
-	private static final float BRIDGE_PITCH = 79.0F;
-	/** How far ahead of the player's centre (in the travel direction) to fill, in blocks. */
-	private static final double LEAD_DISTANCE = 0.45;
-	/** Extra lookahead, in ticks of current velocity. */
-	private static final double VELOCITY_LOOKAHEAD_TICKS = 2.0;
+	/**
+	 * Camera pitch. At 82°, the crosshair hits the side face of the edge block once the player is
+	 * about 0.18-0.37 blocks past the edge, standing or sneaking. Sneak keeps the player from
+	 * going further than 0.3 blocks past the edge, so the face is always reachable.
+	 */
+	private static final float BRIDGE_PITCH = 82.0F;
+	/** Start sneaking once the player's centre is this close to an unbridged edge (blocks). */
+	private static final double SNEAK_LEAD = 0.2;
+	/** Minimum ticks between use-key clicks (2 ticks = 10 clicks per second). */
+	private static final int CLICK_INTERVAL_TICKS = 2;
 	/** Stop if the player drops this far below the bridge surface. */
 	private static final double FALL_TOLERANCE = 0.6;
-	private static final int MAX_PLACEMENTS_PER_TICK = 1;
+	/** Camera glide timing: base time plus time per degree of the largest turn, clamped. */
+	private static final double GLIDE_BASE_MS = 200.0;
+	private static final double GLIDE_MS_PER_DEGREE = 2.5;
+	private static final double GLIDE_MIN_MS = 250.0;
+	private static final double GLIDE_MAX_MS = 700.0;
 
 	private boolean active;
+	/** True while the camera is still gliding into position; the player doesn't move yet. */
+	private boolean aligning;
+	private float glideStartYaw;
+	private float glideStartPitch;
+	private long glideStartNanos;
+	private long glideDurationNanos;
+	/** Cardinal direction the bridge extends in (opposite to where the player looks). */
+	private Direction travel;
 	private float lockedYaw;
-	/** Unit horizontal vector of travel (opposite the locked look direction). */
-	private double moveX;
-	private double moveZ;
-	/** Y of the block layer being placed. */
+	/** Y of the block layer being bridged. */
 	private int bridgeY;
+	private int clickCooldown;
 
 	void toggle(Minecraft client) {
 		if (active) {
@@ -56,7 +73,7 @@ final class SpeedBridger {
 
 	private void start(Minecraft client) {
 		LocalPlayer player = client.player;
-		if (player == null || client.level == null || client.gameMode == null) {
+		if (player == null || client.level == null) {
 			return;
 		}
 		if (player.isSpectator() || player.getAbilities().flying || player.isPassenger()) {
@@ -67,26 +84,29 @@ final class SpeedBridger {
 			player.sendSystemMessage(Component.translatable("message.brbridger.not_on_ground"));
 			return;
 		}
-		if (!selectBlock(player)) {
+		if (findBlockSlot(player) < 0) {
 			player.sendSystemMessage(Component.translatable("message.brbridger.no_blocks"));
 			return;
 		}
 
-		// Snap to the nearest of 8 directions so the bridge runs dead straight.
-		lockedYaw = Math.round(Mth.wrapDegrees(player.getYRot()) / 45.0F) * 45.0F;
-		double rad = Math.toRadians(lockedYaw);
-		// Look vector is (-sin(yaw), cos(yaw)); travel is the opposite.
-		moveX = Math.sin(rad);
-		moveZ = -Math.cos(rad);
-		double len = Math.sqrt(moveX * moveX + moveZ * moveZ);
-		moveX /= len;
-		moveZ /= len;
-
-		// Block layer directly under the feet (works for full blocks and slabs).
+		Direction facing = Direction.fromYRot(player.getYRot());
+		travel = facing.getOpposite();
+		// The block layer under the feet (also works when standing on slabs).
 		bridgeY = Mth.floor(player.getY() - 0.2);
+		clickCooldown = 0;
+
+		// Glide the camera from where it is now to the bridging angle along the shortest turn.
+		glideStartYaw = player.getYRot();
+		glideStartPitch = player.getXRot();
+		float yawTurn = Mth.wrapDegrees(facing.toYRot() - glideStartYaw);
+		lockedYaw = glideStartYaw + yawTurn;
+		double largestTurn = Math.max(Math.abs(yawTurn), Math.abs(BRIDGE_PITCH - glideStartPitch));
+		double glideMs = Mth.clamp(GLIDE_BASE_MS + largestTurn * GLIDE_MS_PER_DEGREE, GLIDE_MIN_MS, GLIDE_MAX_MS);
+		glideDurationNanos = (long) (glideMs * 1_000_000L);
+		glideStartNanos = System.nanoTime();
+		aligning = true;
 
 		active = true;
-		applyRotation(player);
 		player.sendSystemMessage(Component.translatable("message.brbridger.enabled"));
 	}
 
@@ -95,43 +115,31 @@ final class SpeedBridger {
 			return;
 		}
 		active = false;
-		restoreKey(client.options.keyDown);
-		restoreKey(client.options.keyUp);
+		Options options = client.options;
+		restoreKey(options.keyDown);
+		restoreKey(options.keyUp);
+		restoreKey(options.keyShift);
 		if (client.player != null && messageKey != null) {
 			client.player.sendSystemMessage(Component.translatable(messageKey));
 		}
 	}
 
-	/** Runs at the start of the client tick, before input is read and the player moves. */
+	/**
+	 * Runs at the start of the client tick: before vanilla updates the crosshair target,
+	 * processes key presses and moves the player. Everything here is input.
+	 */
 	void preTick(Minecraft client) {
 		if (!active) {
 			return;
 		}
 		LocalPlayer player = client.player;
-		if (player == null || client.level == null) {
+		ClientLevel level = client.level;
+		if (player == null || level == null) {
 			stop(client, null);
 			return;
 		}
 		if (client.gui.screen() != null) {
 			stop(client, "message.brbridger.disabled");
-			return;
-		}
-
-		applyRotation(player);
-		// Walk backwards; suppress forward so it can't cancel the movement.
-		client.options.keyDown.setDown(true);
-		client.options.keyUp.setDown(false);
-	}
-
-	/** Runs at the end of the client tick, after the player has moved. */
-	void postTick(Minecraft client) {
-		if (!active) {
-			return;
-		}
-		LocalPlayer player = client.player;
-		ClientLevel level = client.level;
-		if (player == null || level == null || client.gameMode == null) {
-			stop(client, null);
 			return;
 		}
 		if (!player.isAlive() || player.isSpectator() || player.getAbilities().flying) {
@@ -142,113 +150,97 @@ final class SpeedBridger {
 			stop(client, "message.brbridger.fell");
 			return;
 		}
-		if (!selectBlock(player)) {
-			stop(client, "message.brbridger.out_of_blocks");
+
+		if (aligning) {
+			// The camera is still gliding into place (see onFrame); hold off until it settles.
 			return;
 		}
 
-		applyRotation(player);
+		Options options = client.options;
 
-		Vec3 pos = player.position();
-		Vec3 vel = player.getDeltaMovement();
-		int placed = 0;
+		// Look back along the bridge.
+		player.setYRot(lockedYaw);
+		player.setXRot(BRIDGE_PITCH);
 
-		// Fill the column under the player first, then the one the leading edge is moving onto.
-		double[][] probes = {
-				{pos.x, pos.z},
-				{pos.x + moveX * LEAD_DISTANCE, pos.z + moveZ * LEAD_DISTANCE},
-				{pos.x + moveX * LEAD_DISTANCE + vel.x * VELOCITY_LOOKAHEAD_TICKS,
-						pos.z + moveZ * LEAD_DISTANCE + vel.z * VELOCITY_LOOKAHEAD_TICKS},
-		};
-		for (double[] probe : probes) {
-			if (placed >= MAX_PLACEMENTS_PER_TICK) {
-				break;
+		// Keep a block in hand by pressing the matching hotbar key.
+		if (!isBlock(player.getMainHandItem())) {
+			int slot = findBlockSlot(player);
+			if (slot < 0) {
+				stop(client, "message.brbridger.out_of_blocks");
+				return;
 			}
-			BlockPos target = BlockPos.containing(probe[0], bridgeY, probe[1]);
-			if (tryFill(client, player, level, target)) {
-				placed++;
+			KeyMapping.click(KeyMappingHelper.getBoundKeyOf(options.keyHotbarSlots[slot]));
+		}
+
+		// Work out which column is next and how close the player is to the edge before it.
+		double along = travel.getAxis().choose(player.getX(), player.getY(), player.getZ());
+		int step = travel.getAxisDirection().getStep();
+		BlockPos under = BlockPos.containing(player.getX(), bridgeY, player.getZ());
+		boolean standingOverBlock = !level.getBlockState(under).canBeReplaced();
+		BlockPos next = standingOverBlock ? under.relative(travel) : under;
+		BlockPos edge = next.relative(travel.getOpposite());
+		// Signed distance of the player's centre past the edge between `edge` and `next`.
+		double boundary = travel.getAxis().choose(edge.getX(), edge.getY(), edge.getZ())
+				+ (step > 0 ? 1.0 : 0.0);
+		double pastEdge = (along - boundary) * step;
+		boolean needBlock = level.getBlockState(next).canBeReplaced();
+
+		// Walk backwards; sneak only at the edge of an unbridged gap.
+		options.keyDown.setDown(true);
+		options.keyUp.setDown(false);
+		options.keyShift.setDown(needBlock && pastEdge > -SNEAK_LEAD);
+
+		// Click when the crosshair is on the side face of the edge block (exactly like a player
+		// timing a right click). Vanilla runs its own raycast and placement this same tick.
+		if (clickCooldown > 0) {
+			clickCooldown--;
+		}
+		if (needBlock && clickCooldown == 0 && isBlock(player.getMainHandItem())) {
+			HitResult hit = player.pick(player.blockInteractionRange(), 1.0F, false);
+			if (hit instanceof BlockHitResult blockHit
+					&& hit.getType() == HitResult.Type.BLOCK
+					&& blockHit.getDirection() == travel
+					&& blockHit.getBlockPos().relative(travel).equals(next)) {
+				KeyMapping.click(KeyMappingHelper.getBoundKeyOf(options.keyUse));
+				clickCooldown = CLICK_INTERVAL_TICKS;
 			}
 		}
 	}
 
 	/**
-	 * Places a block at {@code target} if it is empty. When the target only touches existing
-	 * blocks diagonally (diagonal bridging), the connecting side block is placed instead.
-	 *
-	 * @return true if a placement was sent
+	 * Runs once per rendered frame. Guides the camera smoothly to the bridging angle using an
+	 * ease-in/ease-out curve, like a player moving the mouse, instead of snapping it there.
 	 */
-	private boolean tryFill(Minecraft client, LocalPlayer player, ClientLevel level, BlockPos target) {
-		if (!level.getBlockState(target).canBeReplaced()) {
-			return false;
+	void onFrame(Minecraft client) {
+		if (!active || !aligning) {
+			return;
 		}
-		if (placeAt(client, player, level, target)) {
-			return true;
+		LocalPlayer player = client.player;
+		if (player == null) {
+			return;
 		}
-		// Diagonal gap: bridge it via one of the two cells sharing a face with the previous column.
-		int sx = (int) Math.signum(Math.round(moveX * 10));
-		int sz = (int) Math.signum(Math.round(moveZ * 10));
-		if (sx != 0 && sz != 0) {
-			BlockPos sideX = target.offset(-sx, 0, 0);
-			BlockPos sideZ = target.offset(0, 0, -sz);
-			for (BlockPos side : new BlockPos[] {sideX, sideZ}) {
-				if (level.getBlockState(side).canBeReplaced() && placeAt(client, player, level, side)) {
-					return true;
-				}
-			}
+
+		double t = Math.min(1.0, (System.nanoTime() - glideStartNanos) / (double) glideDurationNanos);
+		double eased = t * t * (3.0 - 2.0 * t); // smoothstep
+		player.setYRot((float) (glideStartYaw + (lockedYaw - glideStartYaw) * eased));
+		player.setXRot((float) (glideStartPitch + (BRIDGE_PITCH - glideStartPitch) * eased));
+
+		if (t >= 1.0) {
+			aligning = false;
 		}
-		return false;
 	}
 
-	private boolean placeAt(Minecraft client, LocalPlayer player, ClientLevel level, BlockPos target) {
-		if (!level.getBlockState(target).canBeReplaced()) {
-			return false;
-		}
-		for (Direction dir : Direction.values()) {
-			if (dir == Direction.UP) {
-				continue; // the space above the target is where the player stands
-			}
-			BlockPos support = target.relative(dir);
-			BlockState supportState = level.getBlockState(support);
-			if (supportState.canBeReplaced() || supportState.getCollisionShape(level, support).isEmpty()) {
-				continue;
-			}
-
-			Direction face = dir.getOpposite(); // face of the support block that points at the target
-			Vec3 hit = Vec3.atCenterOf(support).add(face.getUnitVec3().scale(0.5));
-			BlockHitResult hitResult = new BlockHitResult(hit, face, support, false);
-
-			ItemStack stack = player.getMainHandItem();
-			InteractionResult result = client.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hitResult);
-			if (result instanceof InteractionResult.Success success) {
-				if (success.swingSource() == InteractionResult.SwingSource.PREDICTED) {
-					player.swing(InteractionHand.MAIN_HAND, stack.getInteractAnimation(), false);
-				}
-				return true;
-			}
-			return false;
-		}
-		return false;
-	}
-
-	private void applyRotation(LocalPlayer player) {
-		player.setYRot(lockedYaw);
-		player.setXRot(BRIDGE_PITCH);
-		player.setYHeadRot(lockedYaw);
-	}
-
-	/** Ensures a placeable block is selected, switching hotbar slots if needed. */
-	private static boolean selectBlock(LocalPlayer player) {
-		if (isBlock(player.getMainHandItem())) {
-			return true;
-		}
+	private static int findBlockSlot(LocalPlayer player) {
 		Inventory inventory = player.getInventory();
+		if (isBlock(player.getMainHandItem())) {
+			return inventory.getSelectedSlot();
+		}
 		for (int slot = 0; slot < Inventory.getSelectionSize(); slot++) {
 			if (isBlock(inventory.getItem(slot))) {
-				inventory.setSelectedSlot(slot);
-				return true;
+				return slot;
 			}
 		}
-		return false;
+		return -1;
 	}
 
 	private static boolean isBlock(ItemStack stack) {
