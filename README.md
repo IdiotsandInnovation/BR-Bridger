@@ -1,6 +1,11 @@
 # BR Bridger
 
-A client-side Fabric mod for Minecraft Java 26.3 that speedbridges for you.
+A client-side Fabric mod that speedbridges for you. Two builds are available:
+
+- **Minecraft 26.3** (Fabric + Fabric API) in the repository root
+- **Minecraft 1.8.9** ([Legacy Fabric](https://legacyfabric.net/) + Legacy Fabric API) in [`1.8.9/`](1.8.9)
+
+Both versions behave the same.
 
 ## Use
 
@@ -27,10 +32,20 @@ Change the key under **Options > Controls > Key Binds > BR Bridger**.
 
 ## Build
 
-You need a Java 25 JDK.
+You need a Java 25 JDK to run Gradle. Both builds use the same Gradle wrapper.
+
+**26.3:**
 
 ```sh
 ./gradlew build
 ```
 
 The JAR is written to `build/libs/br-bridger-2.0.0.jar`. Install it in a Fabric 26.3 profile together with Fabric API.
+
+**1.8.9:**
+
+```sh
+./gradlew -p 1.8.9 build
+```
+
+The JAR is written to `1.8.9/build/libs/br-bridger-2.0.0+1.8.9.jar`. It targets Java 8, like the game. Install it in a Legacy Fabric 1.8.9 profile together with Legacy Fabric API.
