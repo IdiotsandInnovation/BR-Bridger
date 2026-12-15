@@ -2,6 +2,7 @@
 	"key.category.brbridger.controls": "BR Bridger",
 	"key.brbridger.toggle": "Start/stop speedbridge",
 	"message.brbridger.enabled": "Speedbridging started",
+	"message.brbridger.enabled_diagonal": "Speedbridging started (diagonal)",
 	"message.brbridger.disabled": "Speedbridging stopped",
 	"message.brbridger.cannot_start": "Can't speedbridge while flying, riding or spectating",
 	"message.brbridger.not_on_ground": "Stand on a block to start speedbridging",

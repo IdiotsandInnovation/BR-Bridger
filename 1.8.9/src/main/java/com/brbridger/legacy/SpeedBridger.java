@@ -1,5 +1,7 @@
 package com.brbridger.legacy;
 
+import java.util.ArrayList;
+import java.util.List;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.option.GameOptions;
 import net.minecraft.client.option.KeyBinding;
@@ -8,10 +10,10 @@ import net.minecraft.entity.player.ClientPlayerEntity;
 import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.item.BlockItem;
 import net.minecraft.item.ItemStack;
-import net.minecraft.text.TranslatableText;
+import net.minecraft.text.LiteralText;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.Box;
 import net.minecraft.util.math.MathHelper;
 
 /**
@@ -26,16 +28,31 @@ import net.minecraft.util.math.MathHelper;
  * walk backwards. As the player steps over the edge, the crosshair lands on the side face of the
  * last block, and a click places the next block there. Sneak is held only during the final moment
  * before the edge, so the player moves at full walking speed the rest of the time.
+ *
+ * <p>Bridges run straight (north/south/east/west) or diagonally at 45°. A diagonal bridge is a
+ * staircase: the crosshair first hits the side of the last block and places a block beside it,
+ * then hits the side of that block and places the next diagonal block.
  */
 public final class SpeedBridger {
 	/**
-	 * Camera pitch. At 82°, the crosshair hits the side face of the edge block once the player is
-	 * about 0.22-0.37 blocks past the edge, standing or sneaking. Sneak keeps the player from
-	 * going further than 0.3 blocks past the edge, so the face is always reachable.
+	 * Camera pitch for straight bridges. At 82°, the crosshair hits the side face of the edge
+	 * block once the player is about 0.22-0.37 blocks past the edge, standing or sneaking. Sneak
+	 * keeps the player from going further than 0.3 blocks past the edge, so the face is always
+	 * reachable.
 	 */
-	private static final float BRIDGE_PITCH = 82.0F;
-	/** Start sneaking once the player's centre is this close to an unbridged edge (blocks). */
-	private static final double SNEAK_LEAD = 0.2;
+	private static final float STRAIGHT_PITCH = 82.0F;
+	/**
+	 * Camera pitch for diagonal bridges. Looking along a diagonal, the crosshair travels √2 times
+	 * further horizontally per block, so it needs a shallower angle: at 78° it hits the edge
+	 * block's side face about 0.23-0.38 blocks past the corner on each axis, which covers where
+	 * sneak holds the player (0.25-0.3).
+	 */
+	private static final float DIAGONAL_PITCH = 78.0F;
+	/**
+	 * How far ahead (in blocks, along the travel direction) the hitbox is checked for ground.
+	 * Sneak is pressed once the hitbox shifted this far would no longer be standing on anything.
+	 */
+	private static final double LOOKAHEAD = 0.5;
 	/** Minimum ticks between use-key clicks (2 ticks = 10 clicks per second). */
 	private static final int CLICK_INTERVAL_TICKS = 2;
 	/** Stop if the player drops this far below the bridge surface. */
@@ -45,6 +62,8 @@ public final class SpeedBridger {
 	private static final double GLIDE_MS_PER_DEGREE = 2.5;
 	private static final double GLIDE_MIN_MS = 250.0;
 	private static final double GLIDE_MAX_MS = 700.0;
+	/** Keeps a hitbox edge lying exactly on a block boundary from counting the next block. */
+	private static final double EPSILON = 1.0E-7;
 
 	private boolean active;
 	/** True while the camera is still gliding into position; the player doesn't move yet. */
@@ -53,16 +72,21 @@ public final class SpeedBridger {
 	private float glideStartPitch;
 	private long glideStartNanos;
 	private long glideDurationNanos;
-	/** Horizontal direction the bridge extends in (opposite to where the player looks). */
-	private Direction travel;
+	/** Travel direction per axis (-1, 0 or 1); opposite to where the player looks. */
+	private int stepX;
+	private int stepZ;
+	/** Unit horizontal travel vector. */
+	private double moveX;
+	private double moveZ;
 	private float lockedYaw;
+	private float lockedPitch;
 	/** Y of the block layer being bridged. */
 	private int bridgeY;
 	private int clickCooldown;
 
-	void toggle(MinecraftClient client) {
+	public void toggle(MinecraftClient client) {
 		if (active) {
-			stop(client, "message.brbridger.disabled");
+			stop(client, "Speedbridging stopped");
 		} else {
 			start(client);
 		}
@@ -74,40 +98,50 @@ public final class SpeedBridger {
 			return;
 		}
 		if (player.isSpectator() || player.abilities.flying || player.hasVehicle()) {
-			message(player, "message.brbridger.cannot_start");
+			message(player, "Can't speedbridge while flying, riding or spectating");
 			return;
 		}
 		if (!player.onGround) {
-			message(player, "message.brbridger.not_on_ground");
+			message(player, "Stand on a block to start speedbridging");
 			return;
 		}
 		if (findBlockSlot(player) < 0) {
-			message(player, "message.brbridger.no_blocks");
+			message(player, "Put a placeable block in your hotbar first");
 			return;
 		}
 
-		Direction facing = Direction.fromRotation(player.yaw);
-		travel = facing.getOpposite();
+		// Snap the view to the nearest of 8 directions: 4 straight, 4 diagonal.
+		glideStartYaw = player.yaw;
+		glideStartPitch = player.pitch;
+		float facingYaw = Math.round(glideStartYaw / 45.0F) * 45.0F;
+		double rad = Math.toRadians(facingYaw);
+		// The look vector is (-sin yaw, cos yaw); travel is the opposite.
+		stepX = (int) Math.round(Math.sin(rad));
+		stepZ = (int) Math.round(-Math.cos(rad));
+		double length = Math.sqrt(stepX * stepX + stepZ * stepZ);
+		moveX = stepX / length;
+		moveZ = stepZ / length;
+		boolean diagonal = stepX != 0 && stepZ != 0;
+		lockedPitch = diagonal ? DIAGONAL_PITCH : STRAIGHT_PITCH;
+
 		// The block layer under the feet (also works when standing on slabs).
 		bridgeY = MathHelper.floor(player.y - 0.2);
 		clickCooldown = 0;
 
 		// Glide the camera from where it is now to the bridging angle along the shortest turn.
-		glideStartYaw = player.yaw;
-		glideStartPitch = player.pitch;
-		float yawTurn = MathHelper.wrapDegrees(facing.getHorizontal() * 90.0F - glideStartYaw);
+		float yawTurn = MathHelper.wrapDegrees(facingYaw - glideStartYaw);
 		lockedYaw = glideStartYaw + yawTurn;
-		double largestTurn = Math.max(Math.abs(yawTurn), Math.abs(BRIDGE_PITCH - glideStartPitch));
+		double largestTurn = Math.max(Math.abs(yawTurn), Math.abs(lockedPitch - glideStartPitch));
 		double glideMs = MathHelper.clamp(GLIDE_BASE_MS + largestTurn * GLIDE_MS_PER_DEGREE, GLIDE_MIN_MS, GLIDE_MAX_MS);
 		glideDurationNanos = (long) (glideMs * 1_000_000L);
 		glideStartNanos = System.nanoTime();
 		aligning = true;
 
 		active = true;
-		message(player, "message.brbridger.enabled");
+		message(player, diagonal ? "Speedbridging started (diagonal)" : "Speedbridging started");
 	}
 
-	private void stop(MinecraftClient client, String messageKey) {
+	private void stop(MinecraftClient client, String message) {
 		if (!active) {
 			return;
 		}
@@ -116,8 +150,8 @@ public final class SpeedBridger {
 		restoreKey(options.backKey);
 		restoreKey(options.forwardKey);
 		restoreKey(options.sneakKey);
-		if (client.player != null && messageKey != null) {
-			message(client.player, messageKey);
+		if (client.player != null && message != null) {
+			message(client.player, message);
 		}
 	}
 
@@ -125,7 +159,7 @@ public final class SpeedBridger {
 	 * Runs at the start of the client tick: before vanilla updates the crosshair target,
 	 * processes key presses and moves the player. Everything here is input.
 	 */
-	void preTick(MinecraftClient client) {
+	public void preTick(MinecraftClient client) {
 		if (!active) {
 			return;
 		}
@@ -136,15 +170,15 @@ public final class SpeedBridger {
 			return;
 		}
 		if (client.currentScreen != null) {
-			stop(client, "message.brbridger.disabled");
+			stop(client, "Speedbridging stopped");
 			return;
 		}
 		if (!player.isAlive() || player.isSpectator() || player.abilities.flying) {
-			stop(client, "message.brbridger.disabled");
+			stop(client, "Speedbridging stopped");
 			return;
 		}
 		if (player.y < bridgeY + 1 - FALL_TOLERANCE) {
-			stop(client, "message.brbridger.fell");
+			stop(client, "Speedbridging stopped: you fell off the bridge");
 			return;
 		}
 		if (aligning) {
@@ -155,52 +189,47 @@ public final class SpeedBridger {
 		GameOptions options = client.options;
 
 		// Look back along the bridge.
-		setRotation(player, lockedYaw, BRIDGE_PITCH);
+		setRotation(player, lockedYaw, lockedPitch);
 
 		// Keep a block in hand by pressing the matching hotbar key.
 		if (!isBlock(player.inventory.getMainHandStack())) {
 			int slot = findBlockSlot(player);
 			if (slot < 0) {
-				stop(client, "message.brbridger.out_of_blocks");
+				stop(client, "Speedbridging stopped: out of blocks");
 				return;
 			}
 			KeyBinding.onKeyPressed(options.hotbarKeys[slot].getCode());
 		}
 
-		// Work out which column is next and how close the player is to the edge before it.
-		int stepX = travel.getOffsetX();
-		int stepZ = travel.getOffsetZ();
-		BlockPos under = new BlockPos(MathHelper.floor(player.x), bridgeY, MathHelper.floor(player.z));
-		boolean standingOverBlock = !isReplaceable(world, under);
-		BlockPos next = standingOverBlock ? under.offset(travel) : under;
-		BlockPos edge = next.offset(travel.getOpposite());
-		// Signed distance of the player's centre past the edge between `edge` and `next`.
-		double pastEdge;
-		if (stepX != 0) {
-			double boundary = edge.getX() + (stepX > 0 ? 1.0 : 0.0);
-			pastEdge = (player.x - boundary) * stepX;
-		} else {
-			double boundary = edge.getZ() + (stepZ > 0 ? 1.0 : 0.0);
-			pastEdge = (player.z - boundary) * stepZ;
-		}
-		boolean needBlock = isReplaceable(world, next);
+		// Look at where the hitbox is heading: is there ground under it, and which empty
+		// cells of the bridge layer is it about to pass over?
+		Box box = player.getBoundingBox();
+		double aheadX = moveX * LOOKAHEAD;
+		double aheadZ = moveZ * LOOKAHEAD;
+		boolean groundAhead = hasGround(world,
+				box.minX + aheadX, box.minZ + aheadZ, box.maxX + aheadX, box.maxZ + aheadZ);
+		List<BlockPos> needed = emptyCells(world,
+				Math.min(box.minX, box.minX + aheadX), Math.min(box.minZ, box.minZ + aheadZ),
+				Math.max(box.maxX, box.maxX + aheadX), Math.max(box.maxZ, box.maxZ + aheadZ));
 
-		// Walk backwards; sneak only at the edge of an unbridged gap.
+		// Walk backwards; sneak only when about to walk off an unbridged edge.
 		setKey(options.backKey, true);
 		setKey(options.forwardKey, false);
-		setKey(options.sneakKey, needBlock && pastEdge > -SNEAK_LEAD);
+		setKey(options.sneakKey, !groundAhead);
 
-		// Click when the crosshair is on the side face of the edge block (exactly like a player
-		// timing a right click). Vanilla runs its own raycast and placement this same tick.
+		// Click when the crosshair is on the side face of a bridge block and a click would fill
+		// one of those cells (exactly like a player timing a right click). Vanilla runs its own
+		// raycast and placement this same tick.
 		if (clickCooldown > 0) {
 			clickCooldown--;
 		}
-		if (needBlock && clickCooldown == 0 && isBlock(player.inventory.getMainHandStack())) {
+		if (!needed.isEmpty() && clickCooldown == 0 && isBlock(player.inventory.getMainHandStack())) {
 			BlockHitResult hit = player.rayTrace(client.interactionManager.getReachDistance(), 1.0F);
 			if (hit != null
 					&& hit.type == BlockHitResult.Type.BLOCK
-					&& hit.direction == travel
-					&& hit.getBlockPos().offset(travel).equals(next)) {
+					&& hit.direction.getOffsetY() == 0
+					&& hit.getBlockPos().getY() == bridgeY
+					&& needed.contains(hit.getBlockPos().offset(hit.direction))) {
 				KeyBinding.onKeyPressed(options.useKey.getCode());
 				clickCooldown = CLICK_INTERVAL_TICKS;
 			}
@@ -224,7 +253,7 @@ public final class SpeedBridger {
 		double eased = t * t * (3.0 - 2.0 * t); // smoothstep
 		setRotation(player,
 				(float) (glideStartYaw + (lockedYaw - glideStartYaw) * eased),
-				(float) (glideStartPitch + (BRIDGE_PITCH - glideStartPitch) * eased));
+				(float) (glideStartPitch + (lockedPitch - glideStartPitch) * eased));
 
 		if (t >= 1.0) {
 			aligning = false;
@@ -240,6 +269,32 @@ public final class SpeedBridger {
 		player.prevPitch += pitch - player.pitch;
 		player.yaw = yaw;
 		player.pitch = pitch;
+	}
+
+	/** Whether any block on the bridge layer lies under the given horizontal area. */
+	private boolean hasGround(ClientWorld world, double minX, double minZ, double maxX, double maxZ) {
+		for (int x = MathHelper.floor(minX); x <= MathHelper.floor(maxX - EPSILON); x++) {
+			for (int z = MathHelper.floor(minZ); z <= MathHelper.floor(maxZ - EPSILON); z++) {
+				if (!isReplaceable(world, new BlockPos(x, bridgeY, z))) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	/** The empty cells of the bridge layer under the given horizontal area. */
+	private List<BlockPos> emptyCells(ClientWorld world, double minX, double minZ, double maxX, double maxZ) {
+		List<BlockPos> cells = new ArrayList<BlockPos>(4);
+		for (int x = MathHelper.floor(minX); x <= MathHelper.floor(maxX - EPSILON); x++) {
+			for (int z = MathHelper.floor(minZ); z <= MathHelper.floor(maxZ - EPSILON); z++) {
+				BlockPos pos = new BlockPos(x, bridgeY, z);
+				if (isReplaceable(world, pos)) {
+					cells.add(pos);
+				}
+			}
+		}
+		return cells;
 	}
 
 	private static boolean isReplaceable(ClientWorld world, BlockPos pos) {
@@ -273,7 +328,7 @@ public final class SpeedBridger {
 		KeyBinding.setKeyPressed(binding.getCode(), GameOptions.isPressed(binding));
 	}
 
-	private static void message(ClientPlayerEntity player, String key) {
-		player.addMessage(new TranslatableText(key));
+	private static void message(ClientPlayerEntity player, String text) {
+		player.addMessage(new LiteralText("[BR Bridger] " + text));
 	}
 }

@@ -1,30 +1,39 @@
 package com.brbridger.legacy;
 
-import net.fabricmc.api.ClientModInitializer;
-import net.legacyfabric.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.legacyfabric.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.minecraft.client.option.KeyBinding;
 import org.lwjgl.input.Keyboard;
 
-public class BrBridgerLegacy implements ClientModInitializer {
+/**
+ * Shared state for the 1.8.9 build.
+ *
+ * <p>This build has no dependency on Legacy Fabric API. The API on Modrinth comes in two
+ * incompatible flavours (Legacy Fabric and Ornithe), so everything is wired with this mod's own
+ * mixins instead:
+ * <ul>
+ * <li>{@code GameOptionsMixin} adds the key binding to the Controls menu,</li>
+ * <li>{@code MinecraftClientMixin} runs the bridger at the start of every tick,</li>
+ * <li>{@code GameRendererMixin} runs the camera glide every frame.</li>
+ * </ul>
+ *
+ * <p>Vanilla 1.8.9 doesn't load language files from mods without an API, so names and messages
+ * are plain English.
+ */
+public final class BrBridgerLegacy {
 	public static final SpeedBridger BRIDGER = new SpeedBridger();
 
-	@Override
-	public void onInitializeClient() {
-		KeyBinding toggleKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
-				"key.brbridger.toggle",
-				Keyboard.KEY_G,
-				"key.category.brbridger.controls"
-		));
+	private static KeyBinding toggleKey;
 
-		// Inputs are applied at the start of the tick, before vanilla reads them.
-		ClientTickEvents.START_CLIENT_TICK.register(client -> {
-			while (toggleKey.wasPressed()) {
-				BRIDGER.toggle(client);
-			}
-			BRIDGER.preTick(client);
-		});
+	private BrBridgerLegacy() {
+	}
 
-		// The per-frame camera glide is driven from GameRendererMixin.
+	/**
+	 * The start/stop key. Created on first use, which is when the game options are built, so it
+	 * exists before the saved key bindings are read from options.txt.
+	 */
+	public static KeyBinding toggleKey() {
+		if (toggleKey == null) {
+			toggleKey = new KeyBinding("Start/stop speedbridge", Keyboard.KEY_G, "BR Bridger");
+		}
+		return toggleKey;
 	}
 }
